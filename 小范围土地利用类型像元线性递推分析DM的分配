@@ -9,8 +9,8 @@ import pandas as pd
 
 
 # ---------------------- 研究区和模型参数 ----------------------
-REGION = "巴西亚马逊南缘"
-LON, LAT = -60.35, -12.85
+REGION = "中非国东部"
+LON, LAT = 24.209, 6.350
 YEAR = 2010
 TARGET_SIDE_KM = 5.0
 SEARCH_SIDES_KM = (2.0, 5.0, 10.0, 25.0, 50.0)
@@ -329,6 +329,11 @@ def run():
                 data["C_AG_FL"][month_index, target_index] * pixel_area / 1000
             )
             target_fraction_valid = valid_fraction[target_index]
+            present = fractions[target_index] > ACTIVE_CLASS_EPS
+            needs_allocation = (
+                target_fraction_valid and 0 < target_burn <= 1
+                and np.isfinite(target_ag) and target_ag > 0
+            )
 
             local_fit = None
             chosen_side = np.nan
@@ -378,6 +383,9 @@ def run():
                     local_fit = fit
                     chosen_side = side
                     used_reference = used
+                    # 有碳待分配时，缺少目标类别的系数就继续检查下一窗口。
+                    if needs_allocation and not np.isfinite(fit["q"][present]).all():
+                        continue
                     break
 
             target_allocation = np.full(9, np.nan)
@@ -417,7 +425,6 @@ def run():
                 status = "逐级扩窗后回归仍不可识别"
             else:
                 q = local_fit["q"]
-                present = fractions[target_index] > ACTIVE_CLASS_EPS
                 if np.any(~np.isfinite(q[present])):
                     status = "目标含有邻域未出现的土地类型"
                 else:
