@@ -1,0 +1,758 @@
+from datetime import datetime, timedelta
+from pathlib import Path
+import json
+import math
+import os
+import tempfile
+from collections import Counter
+from contextlib import ExitStack
+
+import h5py
+import numpy as np
+import pandas as pd
+from tqdm import tqdm
+
+
+# ---------------------- 研究区和模型参数 ----------------------
+REGION = "民主刚果中部"
+LON, LAT = 22.09 , -4.77
+YEAR = 2010
+TARGET_SIDE_KM = 5.0
+LARGE_AREA_MODE = True  # 仅切换参考窗；目标边长仍由 TARGET_SIDE_KM 指定
+SEARCH_SIDES_KM = ((2.0, 5.0, 10.0, 15.0, 20.0) if LARGE_AREA_MODE else
+                   (2.0, 5.0, 10.0, 25.0, 50.0))
+BLOCK_PIXELS = 8  # 每块最多处理的连续同行目标像元数，不裁剪参考窗口
+
+# 参考样本总数至少达到待估类别数乘以该系数。
+MIN_PIXELS_PER_CLASS = 2
+# 组成矩阵条件数高于该值时视为不稳定，继续扩大搜索。可在试点后做敏感性分析。
+MAX_CONDITION_NUMBER = 1.0e4
+FRACTION_EPS = 1.0e-6
+ACTIVE_CLASS_EPS = 1.0e-4
+
+# 有可靠的类别级 kg C/kg DM 系数时填写。否则只输出 C，DM 保持空值。
+KG_C_PER_KG_DM = {}
+
+GLC_ROOT = Path(r"D:\Users\linyu\Desktop\GLC_FCS30D数据\全球拼接结果\重分类结果")
+GFED_ROOT = Path(r"C:\Users\linyu\Desktop\科研\Model data for GFED（500m和0.25°）\500m 2002-2023的BA与emission数据\2010\500m_2010\全球拼接结果")
+GLC_FILE = GLC_ROOT / "GLC_FCS30D_2010_fractions_GFED500_9class.nc"
+GFED_CLASS_FILE = GFED_ROOT / "九类重分类结果" / "GFED500_landcover_9class.nc"
+GFED_FIRE_FILE = GFED_ROOT / "GFED500_all_variables_global_2010.nc"
+OUTPUT_ROOT = GLC_ROOT / "大范围领域递推试点"
+
+CLASS_NAMES = [
+    "水体", "森林", "灌木地与稀树草原", "草地", "耕地",
+    "湿地", "建设用地", "裸地与稀疏植被", "冰雪",
+]
+
+
+def dataset_units(dataset):
+    value = dataset.attrs["units"]
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def read_local(dataset, rows, cols, row_min, col_min):
+    """读取选定行列所在的最小矩形，再抽取窗口像元。"""
+    block = np.asarray(
+        dataset[..., rows.min():rows.max() + 1, cols.min():cols.max() + 1],
+        dtype=np.float64,
+    )
+    values = block[..., rows - row_min, cols - col_min]
+    for name in ("_FillValue", "missing_value"):
+        for fill in np.ravel(dataset.attrs.get(name, [])):
+            values[values == fill] = np.nan
+    scale = float(np.asarray(dataset.attrs.get("scale_factor", 1)).item())
+    offset = float(np.asarray(dataset.attrs.get("add_offset", 0)).item())
+    return values * scale + offset
+
+
+def _window_spans(center_lon, center_lat, side_km, grid):
+    """按像元中心是否落入方窗选取像元，方窗边长为 side_km。"""
+    x0, dx, y0, dy, earth_radius, nrows, ncols = grid
+    half_side_m = side_km * 500.0
+    center_y = earth_radius * math.radians(center_lat)
+    row_a = (center_y - half_side_m - y0) / dy
+    row_b = (center_y + half_side_m - y0) / dy
+    row_low, row_high = sorted((row_a, row_b))
+
+    for row in range(math.floor(row_low) - 1, math.ceil(row_high) + 1):
+        y = y0 + (row + 0.5) * dy
+        if abs(y - center_y) > half_side_m + 1e-7:
+            continue
+        row_latitude = y / earth_radius
+        center_x = earth_radius * math.radians(center_lon) * math.cos(row_latitude)
+        col_low = math.ceil((center_x - half_side_m - x0) / dx - 0.5 - 1e-10)
+        col_high = math.floor((center_x + half_side_m - x0) / dx - 0.5 + 1e-10)
+        if row < 0 or row >= nrows or col_low < 0 or col_high >= ncols:
+            raise ValueError("研究窗口越过全球网格边缘。")
+        if col_low <= col_high:
+            yield row, col_low, col_high
+
+
+def grid_window(center_lon, center_lat, side_km, grid):
+    return [(r, c) for r, lo, hi in _window_spans(center_lon, center_lat, side_km, grid)
+            for c in range(lo, hi + 1)]
+
+
+def pixel_lonlat(cell, grid):
+    row, col = cell
+    x0, dx, y0, dy, earth_radius, _, _ = grid
+    latitude_rad = (y0 + (row + 0.5) * dy) / earth_radius
+    longitude = math.degrees(
+        (x0 + (col + 0.5) * dx) / (earth_radius * math.cos(latitude_rad))
+    )
+    return longitude, math.degrees(latitude_rad)
+
+
+def nonnegative_least_squares(matrix, response):
+    """用 Lawson-Hanson 主动集算法求小型非负最小二乘问题。"""
+    columns = matrix.shape[1]
+    coefficients = np.zeros(columns, dtype=np.float64)
+    passive = np.zeros(columns, dtype=bool)
+    tolerance = 1e-12 * max(1.0, np.linalg.norm(matrix, ord=2) * np.linalg.norm(response))
+    max_iterations = 30 * columns * columns
+    iterations = 0
+
+    while True:
+        residual = response - matrix @ coefficients
+        gradient = matrix.T @ residual
+        eligible = np.where(~passive, gradient, -np.inf)
+        candidate = int(np.argmax(eligible))
+        if eligible[candidate] <= tolerance:
+            return coefficients
+
+        passive[candidate] = True
+        while True:
+            iterations += 1
+            if iterations > max_iterations:
+                raise RuntimeError("非负最小二乘主动集算法未收敛。")
+
+            trial = np.zeros(columns, dtype=np.float64)
+            trial[passive] = np.linalg.lstsq(
+                matrix[:, passive], response, rcond=None
+            )[0]
+            if np.all(trial[passive] > tolerance):
+                coefficients = trial
+                break
+
+            nonpositive = passive & (trial <= tolerance)
+            ratios = coefficients[nonpositive] / (
+                coefficients[nonpositive] - trial[nonpositive]
+            )
+            step = float(np.min(ratios)) if len(ratios) else 0.0
+            coefficients += step * (trial - coefficients)
+            remove = passive & (coefficients <= tolerance)
+            coefficients[remove] = 0.0
+            passive[remove] = False
+
+
+def _load_blocks(block_pixels=None):
+    with (
+        h5py.File(GFED_FIRE_FILE, "r") as fire_file,
+        h5py.File(GFED_CLASS_FILE, "r") as class_file,
+        h5py.File(GLC_FILE, "r") as glc_file,
+    ):
+        fire = fire_file["MOD_Grid"]
+        land_cover = glc_file["MOD_Grid"]
+        transform = fire["_HDFEOS_CRS"].attrs["GeoTransform"]
+        # The GFED 9-class file stores landcover_9class at the file root and
+        # does not have an _HDFEOS_CRS group. The user has confirmed that all
+        # three inputs are aligned, so cross-file compatibility is checked by
+        # spatial dimensions instead of assuming identical HDF-EOS layouts.
+
+        x0, dx, x_rotation, y0, y_rotation, dy = map(float, transform)
+        if x_rotation != 0 or y_rotation != 0 or dx <= 0 or dy >= 0:
+            raise ValueError("输入网格不是预期的 MODIS 正弦投影网格。")
+        grid = (
+            x0, dx, y0, dy,
+            float(np.asarray(fire["Projection"].attrs["earth_radius"]).item()),
+            len(fire["YDim"]), len(fire["XDim"]),
+        )
+        dates = [
+            datetime(1900, 1, 1) + timedelta(days=float(value))
+            for value in fire["time"][:]
+        ]
+        if [(date.year, date.month) for date in dates] != [
+            (YEAR, month) for month in range(1, 13)
+        ]:
+            raise ValueError("GFED 月份不完整或年份与 YEAR 不一致。")
+        if not dataset_units(fire["time"]).startswith("days since 1900-01-01"):
+            raise ValueError("GFED 时间单位与预期不一致。")
+        months = [date.strftime("%Y-%m") for date in dates]
+
+        np.testing.assert_array_equal(
+            land_cover["class_code"][:], np.arange(1, 10)
+        )
+        if class_file["landcover_9class"].shape[-2:] != grid[-2:]:
+            raise ValueError(
+                "GFED 九类文件 landcover_9class 的空间维度与 BA/排放网格不一致。"
+            )
+
+        spans = list(_window_spans(LON, LAT, TARGET_SIDE_KM, grid))
+        if not spans:
+            raise ValueError("目标窗口内没有像元中心。")
+        total = sum(hi - lo + 1 for _, lo, hi in spans)
+        if block_pixels is None:  # 兼容旧接口，run() 不走这个分支
+            blocks = ([(r, c) for r, lo, hi in spans for c in range(lo, hi + 1)],)
+        else:
+            blocks = ([(r, c) for c in range(start, min(start + block_pixels, hi + 1))]
+                      for r, lo, hi in spans for start in range(lo, hi + 1, block_pixels))
+        for target_cells in blocks:
+            # 每个目标像元分别围绕自身建立逐级扩大的参考窗口。
+            reference_windows = {}
+            for target in target_cells:
+                target_lon, target_lat = pixel_lonlat(target, grid)
+                reference_windows[target] = [
+                    grid_window(target_lon, target_lat, side, grid)
+                    for side in SEARCH_SIDES_KM
+                ]
+
+            all_cells = set(target_cells)
+            for windows in reference_windows.values():
+                all_cells.update(windows[-1])
+            cells = sorted(all_cells)
+            rows, cols = np.asarray(cells).T
+            row_min, col_min = int(rows.min()), int(cols.min())
+            row_max, col_max = int(rows.max()), int(cols.max())
+
+            def read(dataset):
+                if dataset.shape[-2:] != grid[-2:]:
+                    raise ValueError(f"{dataset.name} 的空间维度与 GFED 不一致。")
+                return read_local(dataset, rows, cols, row_min, col_min)
+
+            result = {
+                "cells": cells,
+                "old_biome": read(fire["biomes/BIOME_TYPE"]),
+                "gfed_class": read(class_file["landcover_9class"]),
+            }
+            for variable in (
+                "fraction", "coverage_fraction", "unmapped_fraction",
+                "woody_cropland_fraction",
+            ):
+                result[variable] = read(land_cover["land_cover/" + variable])
+
+            for variable in ("BA_TOT", "BA_FL", "C_AG_TOT", "C_AG_FL", "C_BG_TOT"):
+                if variable.startswith("BA_"):
+                    dataset = fire["burned_area/" + variable]
+                    expected_unit = "fraction of grid cell month^-1"
+                else:
+                    dataset = fire["emissions/" + variable]
+                    expected_unit = "g C m^-2 month^-1"
+                if dataset.shape[0] != 12 or dataset_units(dataset) != expected_unit:
+                    raise ValueError(f"{dataset.name} 的单位或月份数不符。")
+                result[variable] = read(dataset)
+
+            yield (grid, months, target_cells, reference_windows, result), total, spans
+
+
+def load_study_windows():
+    """保留原始整区读取接口；大范围运行请使用 run()。"""
+    blocks = _load_blocks()
+    try:
+        return next(blocks)[0]
+    finally:
+        blocks.close()
+
+
+def fit_local_nonnegative_mixture(fractions, carbon_density, burned_fraction):
+    """拟合 y = X q，权重为 BA_TOT。"""
+    if fractions.ndim != 2 or fractions.shape[0] == 0:
+        return None
+
+    observed_classes = np.flatnonzero(
+        np.max(fractions, axis=0) > ACTIVE_CLASS_EPS
+    )
+    if len(observed_classes) == 0:
+        return None
+
+    matrix = fractions[:, observed_classes]
+    response = carbon_density / burned_fraction
+    weights = burned_fraction
+    weighted_matrix = matrix * np.sqrt(weights)[:, None]
+    weighted_response = response * np.sqrt(weights)
+
+    rank = int(np.linalg.matrix_rank(weighted_matrix))
+    condition = float(np.linalg.cond(weighted_matrix))
+    observations = len(response)
+    minimum_observations = max(
+        len(observed_classes) + 1,
+        MIN_PIXELS_PER_CLASS * len(observed_classes),
+    )
+    qualifies = (
+        observations >= minimum_observations
+        and rank == len(observed_classes)
+        and np.isfinite(condition)
+        and condition <= MAX_CONDITION_NUMBER
+    )
+    if not qualifies:
+        return {
+            "classes": observed_classes, "q": None,
+            "n": observations, "rank": rank, "condition": condition,
+            "rmse": np.nan, "qualifies": False,
+        }
+
+    coefficients = nonnegative_least_squares(weighted_matrix, weighted_response)
+    residual = response - matrix @ coefficients
+    rmse = float(np.sqrt(np.average(residual ** 2, weights=weights)))
+    full_q = np.full(9, np.nan)
+    full_q[observed_classes] = coefficients
+    return {
+        "classes": observed_classes, "q": full_q,
+        "n": observations, "rank": rank, "condition": condition,
+        "rmse": rmse, "qualifies": True,
+    }
+
+
+def _process_block(block):
+    grid, months, targets, windows, data = block
+    cell_index = {cell: index for index, cell in enumerate(data["cells"])}
+    pixel_area = abs(grid[1] * grid[3])
+    fractions = data["fraction"].T
+    fraction_sum = np.sum(fractions, axis=1)
+    valid_fraction = (
+        np.isfinite(fractions).all(axis=1)
+        & (fractions >= 0).all(axis=1)
+        & (fractions <= 1 + FRACTION_EPS).all(axis=1)
+        & (np.abs(fraction_sum - 1) <= FRACTION_EPS)
+        & (np.abs(data["coverage_fraction"] - 1) <= FRACTION_EPS)
+        & (np.abs(data["unmapped_fraction"]) <= FRACTION_EPS)
+    )
+    # 仅消除浮点舍入误差，不把缺测或待定面积重新分到九类。
+    fractions = fractions.copy()
+    fractions[valid_fraction] /= fraction_sum[valid_fraction, None]
+
+    for target in targets:
+        target_rows, class_rows, reference_rows, fit_rows = [], [], [], []
+        target_index = cell_index[target]
+        longitude, latitude = pixel_lonlat(target, grid)
+        reference_indices = [
+            np.asarray(
+                [cell_index[cell] for cell in window if cell != target],
+                dtype=int,
+            )
+            for window in windows[target]
+        ]
+
+        for month_index, month in enumerate(months):
+            target_burn = data["BA_TOT"][month_index, target_index]
+            target_ag = (
+                data["C_AG_TOT"][month_index, target_index] * pixel_area / 1000
+            )
+            target_bg = (
+                data["C_BG_TOT"][month_index, target_index] * pixel_area / 1000
+            )
+            target_fl = data["BA_FL"][month_index, target_index]
+            target_agfl = (
+                data["C_AG_FL"][month_index, target_index] * pixel_area / 1000
+            )
+            target_fraction_valid = valid_fraction[target_index]
+            present = fractions[target_index] > ACTIVE_CLASS_EPS
+            needs_allocation = (
+                target_fraction_valid and 0 < target_burn <= 1
+                and np.isfinite(target_ag) and target_ag > 0
+            )
+
+            local_fit = None
+            chosen_side = np.nan
+            diagnostic_by_side = []
+            used_reference = np.array([], dtype=int)
+
+            for side, candidate_indices in zip(
+                SEARCH_SIDES_KM, reference_indices
+            ):
+                if not len(candidate_indices):
+                    fit = {
+                        "classes": np.array([], dtype=int), "q": None,
+                        "n": 0, "rank": 0, "condition": np.nan,
+                        "rmse": np.nan, "qualifies": False,
+                    }
+                    used = np.array([], dtype=int)
+                else:
+                    b = data["BA_TOT"][month_index, candidate_indices]
+                    c = data["C_AG_TOT"][month_index, candidate_indices]
+                    valid_reference = (
+                        (b > 0) & (b <= 1) & np.isfinite(b)
+                        & (c >= 0) & np.isfinite(c)
+                        & valid_fraction[candidate_indices]
+                    )
+                    used = candidate_indices[valid_reference]
+                    fit = fit_local_nonnegative_mixture(
+                        fractions[used],
+                        data["C_AG_TOT"][month_index, used],
+                        data["BA_TOT"][month_index, used],
+                    )
+                    if fit is None:
+                        fit = {
+                            "classes": np.array([], dtype=int), "q": None,
+                            "n": 0, "rank": 0, "condition": np.nan,
+                            "rmse": np.nan, "qualifies": False,
+                        }
+
+                diagnostic_by_side.append((side, fit))
+                fit_rows.append({
+                    "目标行": target[0], "目标列": target[1], "月份": month,
+                    "搜索边长_km": side, "过火参考像元数": fit["n"],
+                    "待估类别数": len(fit["classes"]), "矩阵秩": fit["rank"],
+                    "条件数": fit["condition"], "加权RMSE_gC_m2": fit["rmse"],
+                    "达到样本数秩和条件数要求": fit["qualifies"],
+                })
+                if fit["qualifies"]:
+                    local_fit = fit
+                    chosen_side = side
+                    used_reference = used
+                    # 有碳待分配时，缺少目标类别的系数就继续检查下一窗口。
+                    if needs_allocation and not np.isfinite(fit["q"][present]).all():
+                        continue
+                    break
+
+            target_allocation = np.full(9, np.nan)
+            target_ba = np.full(9, np.nan)
+            target_ba_low = np.full(9, np.nan)
+            target_ba_high = np.full(9, np.nan)
+            valid_burn = np.isfinite(target_burn) and 0 <= target_burn <= 1
+            valid_ag = np.isfinite(target_ag) and target_ag >= 0
+
+            if valid_burn and target_fraction_valid:
+                target_ba = target_burn * fractions[target_index] * pixel_area
+                target_ba_low = (
+                    np.maximum(0, target_burn + fractions[target_index] - 1)
+                    * pixel_area
+                )
+                target_ba_high = (
+                    np.minimum(target_burn, fractions[target_index]) * pixel_area
+                )
+
+            if not valid_burn or not valid_ag:
+                status = "目标燃烧数据缺失或无效"
+            elif not target_fraction_valid:
+                status = "目标GLC覆盖不完整或含待定面积"
+            elif target_burn == 0:
+                target_allocation[:] = 0
+                target_ba[:] = 0
+                target_ba_low[:] = 0
+                target_ba_high[:] = 0
+                status = (
+                    "无目标火烧，邻域模型可估"
+                    if local_fit is not None else "无目标火烧，邻域回归不可识别"
+                )
+            elif target_ag == 0:
+                target_allocation[:] = 0
+                status = "过火但地上碳为零"
+            elif local_fit is None:
+                status = "逐级扩窗后回归仍不可识别"
+            else:
+                q = local_fit["q"]
+                if np.any(~np.isfinite(q[present])):
+                    status = "目标含有邻域未出现的土地类型"
+                else:
+                    weights = target_ba[present] * q[present]
+                    if not np.isfinite(weights).all() or weights.sum() <= 0:
+                        status = "目标类型燃烧碳权重为零或无效"
+                    else:
+                        target_allocation[:] = 0
+                        target_allocation[present] = target_ag * weights / weights.sum()
+                        status = "局地混合像元非负回归分配"
+
+            allocation_valid = np.isfinite(target_allocation).all()
+            if allocation_valid:
+                np.testing.assert_allclose(
+                    target_allocation.sum(), target_ag, rtol=1e-10, atol=1e-8
+                )
+            if np.isfinite(target_ba).all():
+                np.testing.assert_allclose(
+                    target_ba.sum(), target_burn * pixel_area,
+                    rtol=1e-10, atol=1e-6,
+                )
+
+            target_rows.append({
+                "行": target[0], "列": target[1], "经度": longitude,
+                "纬度": latitude, "月份": month, "像元面积_m2": pixel_area,
+                "GFED原模型代码": data["old_biome"][target_index],
+                "GFED九类代码": data["gfed_class"][target_index],
+                "GLC覆盖率": data["coverage_fraction"][target_index],
+                "GLC待定比例": data["unmapped_fraction"][target_index],
+                "BA_TOT": target_burn, "BA_FL": target_fl,
+                "BA_TOT_m2": target_burn * pixel_area,
+                "C_AG_kg": target_ag, "C_AG_FL_kg": target_agfl,
+                "C_BG_kg": target_bg, "采用参考边长_km": chosen_side,
+                "邻域参考像元数": local_fit["n"] if local_fit else 0,
+                "矩阵条件数": local_fit["condition"] if local_fit else np.nan,
+                "状态": status,
+                "已分配C_AG_kg": target_allocation.sum() if allocation_valid else np.nan,
+                "未分配C_AG_kg": 0 if allocation_valid else target_ag,
+                "C_AG守恒差_kg": (
+                    target_allocation.sum() - target_ag if allocation_valid else np.nan
+                ),
+            })
+
+            q = local_fit["q"] if local_fit else np.full(9, np.nan)
+            for class_index, class_name in enumerate(CLASS_NAMES):
+                class_rows.append({
+                    "行": target[0], "列": target[1], "月份": month,
+                    "类别代码": class_index + 1, "类别": class_name,
+                    "GLC比例": fractions[target_index, class_index],
+                    "BA下界_m2": target_ba_low[class_index],
+                    "BA基准_m2": target_ba[class_index],
+                    "BA上界_m2": target_ba_high[class_index],
+                    "拟合q_gC每m2过火面积": q[class_index],
+                    "分配C_AG_kg": target_allocation[class_index],
+                    "分配DM_kg": (
+                        target_allocation[class_index] / KG_C_PER_KG_DM[class_index + 1]
+                        if class_index + 1 in KG_C_PER_KG_DM
+                        and np.isfinite(target_allocation[class_index]) else np.nan
+                    ),
+                    "采用参考边长_km": chosen_side, "状态": status,
+                })
+
+            if local_fit is not None:
+                for ref_index in used_reference:
+                    reference_rows.append({
+                        "目标行": target[0], "目标列": target[1], "月份": month,
+                        "采用参考边长_km": chosen_side,
+                        "参考行": data["cells"][ref_index][0],
+                        "参考列": data["cells"][ref_index][1],
+                        "GFED原模型代码": data["old_biome"][ref_index],
+                        "GFED九类代码": data["gfed_class"][ref_index],
+                        "BA_TOT": data["BA_TOT"][month_index, ref_index],
+                        "C_AG密度_gC_m2": data["C_AG_TOT"][month_index, ref_index],
+                    })
+
+            yield target_rows, class_rows, fit_rows, reference_rows
+            target_rows, class_rows, fit_rows, reference_rows = [], [], [], []
+
+
+# ---------------------- NetCDF 输出（只取已算好的表值） ----------------------
+# (NetCDF 变量名, 原 CSV 列名, 单位)
+_NC_STATIC = (
+    ("longitude", "经度", "degrees_east"), ("latitude", "纬度", "degrees_north"),
+    ("pixel_area", "像元面积_m2", "m2"), ("gfed_biome_code", "GFED原模型代码", "1"),
+    ("gfed_class_code", "GFED九类代码", "1"), ("glc_coverage", "GLC覆盖率", "1"),
+    ("glc_unmapped", "GLC待定比例", "1"),
+)
+_NC_MONTH = (
+    ("BA_TOT", "BA_TOT", "1"), ("BA_FL", "BA_FL", "1"),
+    ("BA_TOT_m2", "BA_TOT_m2", "m2"), ("C_AG_kg", "C_AG_kg", "kg"),
+    ("C_AG_FL_kg", "C_AG_FL_kg", "kg"), ("C_BG_kg", "C_BG_kg", "kg"),
+    ("reference_side_km", "采用参考边长_km", "km"),
+    ("reference_count", "邻域参考像元数", "1"), ("condition_number", "矩阵条件数", "1"),
+    ("allocated_C_AG_kg", "已分配C_AG_kg", "kg"),
+    ("unallocated_C_AG_kg", "未分配C_AG_kg", "kg"), ("C_AG_balance_kg", "C_AG守恒差_kg", "kg"),
+)
+_NC_CLASS = (
+    ("BA_low_m2", "BA下界_m2", "m2"), ("BA_base_m2", "BA基准_m2", "m2"),
+    ("BA_high_m2", "BA上界_m2", "m2"), ("q_gC_per_m2_burned", "拟合q_gC每m2过火面积", "g m-2"),
+    ("C_AG_by_class_kg", "分配C_AG_kg", "kg"), ("DM_by_class_kg", "分配DM_kg", "kg"),
+)
+_NC_STATES = (
+    "目标燃烧数据缺失或无效", "目标GLC覆盖不完整或含待定面积", "无目标火烧，邻域模型可估",
+    "无目标火烧，邻域回归不可识别", "过火但地上碳为零", "逐级扩窗后回归仍不可识别",
+    "目标含有邻域未出现的土地类型", "目标类型燃烧碳权重为零或无效", "局地混合像元非负回归分配",
+)
+
+
+def _init_nc(nc, block, spans):
+    grid, months = block[:2]
+    x0, dx, y0, dy, radius = grid[:5]
+    r0, r1 = spans[0][0], spans[-1][0]
+    c0, c1 = min(lo for _, lo, _ in spans), max(hi for _, _, hi in spans)
+    nr, nx, nt, nk = r1-r0+1, c1-c0+1, len(months), len(CLASS_NAMES)
+    for name, size in (("time", nt), ("land_class", nk), ("y", nr), ("x", nx)):
+        nc.createDimension(name, size)
+
+    def axis(name, dim, dtype, values, **attrs):
+        v = nc.createVariable(name, dtype, (dim,))
+        v.setncatts(attrs)
+        v[:] = values
+        return v
+
+    rows, cols = np.arange(r0, r1+1), np.arange(c0, c1+1)
+    axis("row", "y", "i4", rows, long_name="zero-based global GFED row")
+    axis("col", "x", "i4", cols, long_name="zero-based global GFED column")
+    axis("y", "y", "f8", y0+(rows+.5)*dy, units="m", standard_name="projection_y_coordinate")
+    axis("x", "x", "f8", x0+(cols+.5)*dx, units="m", standard_name="projection_x_coordinate")
+    origin = datetime(1900, 1, 1)
+    axis("time", "time", "i4", [(datetime.strptime(m, "%Y-%m")-origin).days for m in months],
+         units="days since 1900-01-01", calendar="standard", long_name="month (first day)")
+    axis("land_class", "land_class", "i2", np.arange(1, nk+1),
+         class_names_json=json.dumps(CLASS_NAMES, ensure_ascii=False))
+    projection = nc.createVariable("crs", "i1")
+    projection.assignValue(0)
+    projection.setncatts(dict(grid_mapping_name="sinusoidal", longitude_of_central_meridian=0.,
+                              earth_radius=radius, false_easting=0., false_northing=0.))
+    nc.setncatts(dict(region=REGION, year=YEAR, target_side_km=TARGET_SIDE_KM,
+                      search_sides_km=np.array(SEARCH_SIDES_KM), source_files=json.dumps(
+                      [str(GLC_FILE), str(GFED_CLASS_FILE), str(GFED_FIRE_FILE)], ensure_ascii=False),
+                      note="碳变量为地上/地下碳质量；DM 仅按已配置的类别系数输出。目标范围外留空。"))
+    chunks = {"time": nt, "land_class": nk, "y": 1, "x": min(64, nx)}
+
+    def field(name, dims, label, units, dtype="f8", fill=np.nan):
+        v = nc.createVariable(name, dtype, dims, fill_value=fill, zlib=True, complevel=2,
+                              chunksizes=tuple(chunks[d] for d in dims))
+        v.set_var_chunk_cache(256 * 1024, 101, 0.75)
+        v.setncatts(dict(long_name=label, units=units, grid_mapping="crs"))
+        if name not in ("latitude", "longitude"):
+            v.coordinates = "longitude latitude"
+        else:
+            v.standard_name = name
+        return v
+
+    for name, label, units in _NC_STATIC:
+        field(name, ("y", "x"), label, units)
+    for name, label, units in _NC_MONTH:
+        field(name, ("time", "y", "x"), label, units)
+    field("glc_fraction", ("land_class", "y", "x"), "GLC比例", "1")
+    for name, label, units in _NC_CLASS:
+        field(name, ("time", "land_class", "y", "x"), label, units)
+    status = field("status_code", ("time", "y", "x"), "状态", "1", "i1", -127)
+    status.flag_values = np.arange(1, len(_NC_STATES)+1, dtype=np.int8)
+    status.labels_json = json.dumps(dict(enumerate(_NC_STATES, 1)), ensure_ascii=False)
+    return r0, c0
+
+
+def _write_nc_block(nc, offsets, block, records):
+    # _process_block 的顺序是：同行连续像元 -> 月份 -> 九类。
+    months, cells = block[1:3]
+    n, nt, nk = len(cells), len(months), len(CLASS_NAMES)
+    r, first = cells[0]
+    row, xs = r-offsets[0], slice(first-offsets[1], first-offsets[1]+n)
+    if cells != [(r, first+j) for j in range(n)] or len(records) != n*nt:
+        raise ValueError("NetCDF 写出：目标块索引或月份数与网格不符。")
+    for i, (t, krows) in enumerate(records):
+        if ((t["行"], t["列"]) != cells[i//nt] or t["月份"] != months[i%nt]
+                or len(krows) != nk or any(k["类别代码"] != j for j, k in enumerate(krows, 1))):
+            raise ValueError("NetCDF 写出：像元、月份或九类记录顺序异常。")
+    for name, label, _ in _NC_STATIC:
+        nc[name][row, xs] = [t[label] for t, _ in records[::nt]]
+    for name, label, _ in _NC_MONTH:
+        nc[name][:, row, xs] = np.asarray([t[label] for t, _ in records]).reshape(n, nt).T
+    nc["status_code"][:, row, xs] = np.asarray([
+        _NC_STATES.index(t["状态"])+1 for t, _ in records], dtype=np.int8).reshape(n, nt).T
+    nc["glc_fraction"][:, row, xs] = np.asarray([
+        [k["GLC比例"] for k in krows] for _, krows in records[::nt]]).T
+    for name, label, _ in _NC_CLASS:
+        nc[name][:, :, row, xs] = np.asarray([
+            [k[label] for k in krows] for _, krows in records]).reshape(n, nt, nk).transpose(1, 2, 0)
+
+
+def _nc_work_path(output_folder):
+    """同盘暂存；Windows 下保证传入 netCDF4 的整个路径均为 ASCII。"""
+    folder = output_folder.resolve()
+    if os.name != "nt" or str(folder).isascii():
+        return folder / "gfed_allocation.partial.nc"
+    # 例如 D:/Users/linyu/Desktop，临时名唯一，不占用系统盘，也不覆盖旧文件。
+    last_error = None
+    for parent in folder.parents:
+        if not str(parent).isascii():
+            continue
+        try:
+            fd, name = tempfile.mkstemp(dir=parent, prefix="gfed_", suffix=".partial.nc")
+        except PermissionError as exc:
+            last_error = exc
+            continue
+        os.close(fd)  # Windows 上须先关闭 Python 句柄，再由 netCDF4 打开
+        return Path(name)
+    raise PermissionError(f"未找到同盘可写的纯英文暂存目录：{folder}") from last_error
+
+
+def run():
+    if not SEARCH_SIDES_KM or tuple(sorted(set(SEARCH_SIDES_KM))) != SEARCH_SIDES_KM:
+        raise ValueError("SEARCH_SIDES_KM 必须是递增且无重复的窗口边长。")
+    if any(side <= 0 for side in SEARCH_SIDES_KM):
+        raise ValueError("参考窗口边长必须为正数。")
+    if not 0 < MAX_CONDITION_NUMBER or MIN_PIXELS_PER_CLASS < 1:
+        raise ValueError("回归诊断参数无效。")
+    if any(code not in range(1, 10) or not 0 < value <= 1
+           for code, value in KG_C_PER_KG_DM.items()):
+        raise ValueError("DM 换算系数必须对应九类代码，且在 (0, 1] 内。")
+
+    if not isinstance(BLOCK_PIXELS, int) or BLOCK_PIXELS < 1:
+        raise ValueError("BLOCK_PIXELS 必须是正整数。")
+    try:
+        from netCDF4 import Dataset
+    except ImportError as exc:
+        raise ImportError("输出 .nc 需要 netCDF4；请在当前 Python 环境执行 python -m pip install netCDF4") from exc
+    label = f"{REGION}_{YEAR}_{LON}_{LAT}_{datetime.now():%Y%m%d_%H%M%S}"
+    output_folder = OUTPUT_ROOT / label
+    output_folder.mkdir(parents=True, exist_ok=False)
+    status_counts = Counter()
+    target_count = 0
+    names = ("01_目标像元逐月.csv", "02_九类逐月回归与分配.csv",
+             "03_逐级扩窗回归诊断.csv", "04_实际采用参考像元.csv")
+    # 文件保持打开，只写一次 BOM 和表头。各类记录攒到小批量即刷盘。
+    with ExitStack() as stack:
+        files = [stack.enter_context((output_folder / name).open(
+            "w", encoding="utf-8-sig", newline="")) for name in names]
+        headers = [True] * len(names)
+        buffers = [[] for _ in names]
+
+        def flush(i):
+            if buffers[i]:
+                pd.DataFrame(buffers[i]).to_csv(files[i], header=headers[i], index=False)
+                headers[i] = False
+                buffers[i].clear()
+
+        blocks = _load_blocks(BLOCK_PIXELS)
+        stack.callback(blocks.close)
+        progress = None
+        for block, total, spans in blocks:
+            if progress is None:
+                progress = stack.enter_context(tqdm(total=total, desc="分块拟合与写出",
+                                                     unit="像元", dynamic_ncols=True))
+                nc_tmp = _nc_work_path(output_folder)
+                try:
+                    nc = stack.enter_context(Dataset(str(nc_tmp), "w", format="NETCDF4"))
+                except OSError:
+                    if nc_tmp.exists() and nc_tmp.stat().st_size == 0:
+                        nc_tmp.unlink(missing_ok=True)
+                    raise
+                print(f"NC 暂存位置：{nc_tmp}", flush=True)
+                offsets = _init_nc(nc, block, spans)
+            nc_records = []
+            for batch in _process_block(block):
+                nc_records.append((batch[0][0], batch[1]))
+                status_counts[batch[0][0]["状态"]] += 1
+                for i, records in enumerate(batch):
+                    buffers[i].extend(records)
+                    if len(buffers[i]) >= 4096:
+                        flush(i)
+            _write_nc_block(nc, offsets, block, nc_records)
+            del nc_records
+            n = len(block[2])
+            target_count += n
+            progress.update(n)
+            del block
+        for i in range(len(files)):
+            flush(i)
+            if headers[i]:  # 与原稿的空 DataFrame.to_csv 行为一致
+                pd.DataFrame().to_csv(files[i], index=False)
+
+    nc_final = output_folder / "06_九类逐月分配.nc"
+    try:
+        nc_tmp.replace(nc_final)  # ExitStack 已关闭 Dataset；同盘移动，不复制大文件
+    except OSError as exc:
+        raise OSError(f"NC 已写完但移动失败：{nc_tmp} -> {nc_final}。暂存文件已保留。") from exc
+
+    run_record = {
+        "区域": REGION, "中心经纬度": [LON, LAT], "年份": YEAR,
+        "目标方窗边长_km": TARGET_SIDE_KM,
+        "逐级参考方窗边长_km": list(SEARCH_SIDES_KM),
+        "最少参考像元数规则": f"max(类别数+1, {MIN_PIXELS_PER_CLASS}*类别数)",
+        "最大允许条件数": MAX_CONDITION_NUMBER,
+        "碳干物质换算系数_kgC每kgDM": KG_C_PER_KG_DM,
+        "目标像元数": target_count,
+        "状态计数": dict(status_counts.most_common()),
+        "输入文件": [str(GLC_FILE), str(GFED_CLASS_FILE), str(GFED_FIRE_FILE)],
+        "模型": "每个目标像元和月份用同月局地过火像元拟合 C_AG/BA = GLC九类比例点乘 q，非负最小二乘，逐级扩窗。",
+        "注意": "目标C_AG总量归一化守恒。混合像元BA按面积比例拆分是假设。BA_FL为BA_TOT子集，不重复加总。"
+    }
+    with (output_folder / "05_运行记录.json").open("w", encoding="utf-8") as stream:
+        json.dump(run_record, stream, ensure_ascii=False, indent=2)
+
+    print(pd.Series(dict(status_counts.most_common())).to_string())
+    print(f"目标像元数：{target_count}")
+    print(f"结果目录：{output_folder}")
+    return output_folder
+
+
+if __name__ == "__main__":
+    run()
